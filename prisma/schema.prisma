@@ -1,0 +1,284 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum Role {
+  ADMIN
+  CLIENT
+}
+
+enum InviteStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+  REVOKED
+}
+
+enum ProjectStatus {
+  ACTIVE
+  IN_REVIEW
+  COMPLETED
+  ARCHIVED
+}
+
+// ============================================================
+// USER
+// Synced from Clerk on first sign-in (via webhook or middleware).
+// Role is derived at runtime by comparing user.email to
+// process.env.ADMIN_EMAIL — stored here too for DB-level queries.
+// ============================================================
+
+model User {
+  id        String   @id @default(cuid())
+  clerkId   String   @unique           // Clerk's user ID
+  email     String   @unique
+  name      String?
+  imageUrl  String?                    // Cloudinary URL (client profile image)
+  role      Role     @default(CLIENT)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // A workspace where this user is the assigned client
+  clientWorkspaces Workspace[] @relation("WorkspaceClient")
+
+  // Invites sent to this user's email
+  invitesReceived WorkspaceInvite[]
+
+  // Script notes/feedback left by this user
+  scriptNotes ScriptNote[]
+
+  // Reference URLs (Instagram reels) added by this user
+  referenceUrls ReferenceUrl[]
+
+  @@index([clerkId])
+  @@index([email])
+  @@map("users")
+}
+
+// ============================================================
+// WORKSPACE
+// Created by Admin only.
+// One workspace → one client, many projects.
+// ============================================================
+
+model Workspace {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // The client assigned to this workspace (set after invite is accepted)
+  // No @unique — same client email could theoretically be in multiple workspaces
+  clientId String?
+  client   User?   @relation("WorkspaceClient", fields: [clientId], references: [id], onDelete: SetNull)
+
+  // Projects inside this workspace
+  projects Project[]
+
+  // Pending / historical invites for this workspace
+  invites WorkspaceInvite[]
+
+  @@index([clientId])
+  @@map("workspaces")
+}
+
+// ============================================================
+// WORKSPACE INVITE
+// Admin sends an invite via email.
+// Token is used to build the invite link: /invite?token=<token>
+// ============================================================
+
+model WorkspaceInvite {
+  id        String       @id @default(cuid())
+  email     String                         // Email the invite was sent to
+  token     String       @unique @default(cuid())
+  status    InviteStatus @default(PENDING)
+  expiresAt DateTime                       // Set to now() + 7 days on creation
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  // Populated once the client accepts and their User record exists
+  acceptedById String?
+  acceptedBy   User?   @relation(fields: [acceptedById], references: [id], onDelete: SetNull)
+
+  @@index([token])
+  @@index([email])
+  @@index([workspaceId])
+  @@map("workspace_invites")
+}
+
+// ============================================================
+// PROJECT
+// Belongs to a Workspace. Admin creates; client can view.
+// One script, multiple reference URLs, one raw video, one final video.
+// ============================================================
+
+model Project {
+  id          String        @id @default(cuid())
+  name        String                         // Used as Cloudinary naming prefix
+  description String?
+  status      ProjectStatus @default(ACTIVE)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  // 1-to-1 relations
+  script     Script?
+  rawVideo   RawVideo?
+  finalVideo FinalVideo?
+
+  // 1-to-many relations
+  referenceUrls ReferenceUrl[]
+
+  @@index([workspaceId])
+  @@map("projects")
+}
+
+// ============================================================
+// SCRIPT
+// One per project. Admin writes; client reviews and adds notes.
+// ============================================================
+
+model Script {
+  id        String   @id @default(cuid())
+  content   String   @db.Text           // Full script content (markdown-friendly)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  projectId String  @unique
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  // Client (or admin) feedback notes on the script
+  notes ScriptNote[]
+
+  @@map("scripts")
+}
+
+// ============================================================
+// SCRIPT NOTE
+// Client can leave review notes / edit suggestions on a script.
+// Admin can also add internal notes.
+// ============================================================
+
+model ScriptNote {
+  id        String   @id @default(cuid())
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  scriptId String
+  script   Script @relation(fields: [scriptId], references: [id], onDelete: Cascade)
+
+  authorId String
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([scriptId])
+  @@index([authorId])
+  @@map("script_notes")
+}
+
+// ============================================================
+// REFERENCE URL
+// Instagram reel links. Multiple per project.
+// Both admin and client can add them.
+// Embedded & played directly in the dashboard (no redirect).
+// ============================================================
+
+model ReferenceUrl {
+  id        String   @id @default(cuid())
+  url       String                         // Instagram reel URL (for embedding)
+  label     String?                        // Optional description / context
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  addedById String
+  addedBy   User   @relation(fields: [addedById], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+  @@map("reference_urls")
+}
+
+// ============================================================
+// RAW VIDEO
+// One per project. Uploaded by admin or client.
+// Stored in Cloudinary.
+// Cloudinary public_id format : "{projectName} raw video"
+// DB fileName format          : "{projectName} raw video"
+// Played directly in dashboard via Cloudinary streaming URL.
+// ============================================================
+
+model RawVideo {
+  id                 String   @id @default(cuid())
+  // fileName follows the convention: "<projectName> raw video"
+  fileName           String
+  // Cloudinary identifiers
+  cloudinaryPublicId String   @unique    // e.g. "My Project raw video"
+  cloudinaryUrl      String              // Secure delivery URL from Cloudinary
+  // Optional metadata (populated after Cloudinary upload response)
+  format             String?             // mp4, mov, etc.
+  durationSeconds    Float?
+  sizeBytes          BigInt?
+  width              Int?
+  height             Int?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  projectId String  @unique
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("raw_videos")
+}
+
+// ============================================================
+// FINAL VIDEO
+// One per project. Uploaded by admin only.
+// Stored in Cloudinary.
+// Cloudinary public_id format : "{projectName} final video"
+// DB fileName format          : "{projectName} final video"
+// Played directly in dashboard via Cloudinary streaming URL.
+// ============================================================
+
+model FinalVideo {
+  id                 String   @id @default(cuid())
+  // fileName follows the convention: "<projectName> final video"
+  fileName           String
+  // Cloudinary identifiers
+  cloudinaryPublicId String   @unique    // e.g. "My Project final video"
+  cloudinaryUrl      String              // Secure delivery URL from Cloudinary
+  // Optional metadata (populated after Cloudinary upload response)
+  format             String?
+  durationSeconds    Float?
+  sizeBytes          BigInt?
+  width              Int?
+  height             Int?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  projectId String  @unique
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("final_videos")
+}
